@@ -16,6 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ENABLE_EVAL_HOOK=true \
     ENABLE_V2027_RULES=true \
     RULES_V2027_EFFECTIVE_DATE=2027-01-01 \
+    OMP_THREAD_LIMIT=1 \
     DATA_RESIDENCY_REGION="ap-south-1 (India)"
 
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \

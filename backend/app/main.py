@@ -38,6 +38,20 @@ from .soap_client import soap_client
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    # On ephemeral hosts (e.g. Render Free), seed the latest committed eval report if DB is fresh
+    try:
+        if not db.list_eval_runs(limit=1):
+            report_path = Path(__file__).resolve().parent.parent.parent / "evals" / "latest_report.json"
+            if report_path.exists():
+                rep = json.loads(report_path.read_text(encoding="utf-8"))
+                db.save_eval_run(
+                    "gold_20 + m7_6 (v1.1.0 final)",
+                    "v2027.1",
+                    rep.get("metrics", {}),
+                    rep.get("gold_details", []),
+                )
+    except Exception:
+        pass
     job_queue.start()
     yield
 

@@ -22,3 +22,7 @@ services:
         value: starr-sandbox
       - key: LLM_PROVIDER
         value: local
+      - key: WORKER_CONCURRENCY
+        value: "1"
+      - key: OMP_THREAD_LIMIT
+        value: "1"
