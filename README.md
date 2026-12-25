@@ -1,6 +1,6 @@
 # Starr Health Claims Copilot
 
-An end-to-end health insurance claims adjudication copilot built for **India AI Open — Round 2 (Forward Deployed Engineer · Scale)**.
+An end-to-end health insurance claims adjudication copilot built .
 
 Processes scanned PDFs and phone photos (bills, discharge summaries, handwritten English/Hindi prescriptions, member ID cards, lab reports) → fetches policy records from Starr's legacy **SOAP 1.1 core** → detects **fraud signals** → applies a **date-versioned deterministic rules engine** (`v2026.1` vs `v2027.1`) with clause citations → presents everything in a **split-pane Officer Workbench** with clickable source highlights, mandatory-reason overrides, immutable audit trail, and claim-grounded chat.
 
