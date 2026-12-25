@@ -1,0 +1,505 @@
+"""FastAPI server for Starr Health Claims Copilot.
+
+Serves both the REST API (including the exact evaluator test hook at /api/eval/claims)
+and the built React/Vite officer workbench SPA on a single port.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import db
+from .clause_reasoner import answer_claim_question
+from .config import (
+    DATA_RESIDENCY_REGION,
+    ENABLE_EVAL_HOOK,
+    ENABLE_V2027_RULES,
+    FRONTEND_DIST_DIR,
+    RULES_V2027_EFFECTIVE_DATE,
+    SEED_CLAIMS_DIR,
+    SEED_INDEX_PATH,
+    UPLOAD_DIR,
+)
+from .pipeline import job_queue, process_claim_sync, re_adjudicate_existing_claim
+from .soap_client import soap_client
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    job_queue.start()
+    yield
+
+
+app = FastAPI(
+    title="Starr Health Claims Copilot",
+    version="1.1.0",
+    description="AI-assisted health insurance claims adjudication, fraud detection, SOAP core adapter, and officer workbench.",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------- Request Models ----------------
+
+
+class EvalClaimRequest(BaseModel):
+    claim_id: str
+    policy_number: str
+    files: List[str] = Field(default_factory=list)
+    network: Optional[bool] = None
+
+
+class NetworkUpdateRequest(BaseModel):
+    network: Optional[bool] = None
+    actor: str = "officer@starrhealth.in"
+
+
+class OverrideDecisionRequest(BaseModel):
+    decision: str  # approve | partial | reject | query
+    payable_amount: int
+    reason: str
+    actor: str = "officer@starrhealth.in"
+
+
+class SoapPushRequest(BaseModel):
+    actor: str = "officer@starrhealth.in"
+    remarks: Optional[str] = None
+    force_new_request_id: bool = False
+
+
+class ChatRequest(BaseModel):
+    question: str
+
+
+class SeedRequest(BaseModel):
+    claim_ids: Optional[List[str]] = None
+    limit: int = 12
+
+
+# ---------------- Health & Metadata ----------------
+
+
+@app.get("/api/health")
+def health() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "starr-health-claims-copilot",
+        "version": "1.1.0",
+        "rules_v2027_enabled": ENABLE_V2027_RULES,
+        "rules_v2027_effective_date": RULES_V2027_EFFECTIVE_DATE,
+        "eval_hook_enabled": ENABLE_EVAL_HOOK,
+        "data_residency": DATA_RESIDENCY_REGION,
+        "soap": soap_client.health_summary(),
+    }
+
+
+@app.get("/api/dashboard")
+def dashboard() -> Dict[str, Any]:
+    metrics = db.get_dashboard_metrics()
+    eval_runs = db.list_eval_runs(limit=1)
+    return {
+        "metrics": metrics,
+        "latest_eval": eval_runs[0] if eval_runs else None,
+        "soap": soap_client.health_summary(),
+        "rules": {
+            "active_versions": ["v2026.1 (< 2027-01-01)", "v2027.1 (>= 2027-01-01)"],
+            "v2027_enabled": ENABLE_V2027_RULES,
+            "cutoff_date": RULES_V2027_EFFECTIVE_DATE,
+        },
+        "data_residency": DATA_RESIDENCY_REGION,
+    }
+
+
+# ---------------- Exact Automated Test Hook (M7 updated) ----------------
+
+
+@app.post("/api/eval/claims")
+def eval_hook_submit(req: EvalClaimRequest) -> Dict[str, Any]:
+    """Automated evaluator hook. Keep request/response schema exact."""
+    if not ENABLE_EVAL_HOOK:
+        raise HTTPException(status_code=403, detail="Eval hook is disabled (set ENABLE_EVAL_HOOK=true).")
+    if not req.files:
+        raise HTTPException(status_code=400, detail="files list must not be empty")
+
+    db.upsert_claim_shell(
+        claim_id=req.claim_id,
+        policy_number=req.policy_number,
+        network=req.network,
+        source="eval_hook",
+    )
+    db.log_audit(
+        claim_id=req.claim_id,
+        actor="eval-hook",
+        role="evaluator",
+        event_type="CLAIM_QUEUED",
+        summary=f"Queued claim {req.claim_id} via /api/eval/claims ({len(req.files)} files, network={req.network})",
+        after={"policy_number": req.policy_number, "network": req.network, "files": req.files},
+    )
+    job_queue.enqueue(
+        {
+            "claim_id": req.claim_id,
+            "policy_number": req.policy_number,
+            "network": req.network,
+            "file_urls": req.files,
+            "source": "eval_hook",
+            "use_soap_cache": True,
+        }
+    )
+    return {"status_url": f"/api/eval/claims/{req.claim_id}"}
+
+
+@app.get("/api/eval/claims/{claim_id}")
+def eval_hook_status(claim_id: str) -> Dict[str, Any]:
+    """Automated evaluator polling endpoint with M7 claim_type field."""
+    if not ENABLE_EVAL_HOOK:
+        raise HTTPException(status_code=403, detail="Eval hook is disabled.")
+    claim = db.get_claim(claim_id)
+    if not claim:
+        raise HTTPException(status_code=404, detail=f"Claim {claim_id} not found")
+
+    status = claim["status"]
+    if status != "ready":
+        out: Dict[str, Any] = {"status": status}
+        if status == "failed" and claim.get("error"):
+            out["error"] = claim["error"]
+        return out
+
+    ext_fields = (claim.get("extracted") or {}).get("fields") or {}
+    fraud_codes = [f["code"] for f in (claim.get("fraud_flags") or []) if f.get("code")]
+    return {
+        "status": "ready",
+        "result": {
+            "decision": claim["decision"],
+            "payable_amount": int(claim["payable_amount"] or 0),
+            "claim_type": claim.get("claim_type") or "inpatient",
+            "fields": {
+                "patient_name": ext_fields.get("patient_name") or claim.get("patient_name") or "",
+                "admission_date": ext_fields.get("admission_date") or claim.get("admission_date") or "",
+                "discharge_date": ext_fields.get("discharge_date") or claim.get("discharge_date") or "",
+                "diagnosis": ext_fields.get("diagnosis") or claim.get("diagnosis") or "",
+                "total_billed": int(ext_fields.get("total_billed") or claim.get("total_billed") or 0),
+            },
+            "fraud_flags": fraud_codes,
+        },
+    }
+
+
+# ---------------- Workbench Claims API (M2, M4, M5, M6, M7) ----------------
+
+
+@app.get("/api/claims")
+def list_claims_api(
+    status: Optional[str] = Query(None),
+    decision: Optional[str] = Query(None),
+    claim_type: Optional[str] = Query(None),
+    has_fraud: Optional[bool] = Query(None),
+    search: Optional[str] = Query(None),
+) -> Dict[str, Any]:
+    items = db.list_claims(status=status, decision=decision, claim_type=claim_type, has_fraud=has_fraud, search=search)
+    return {"claims": items, "count": len(items)}
+
+
+@app.get("/api/claims/{claim_id}")
+def get_claim_api(claim_id: str) -> Dict[str, Any]:
+    claim = db.get_claim(claim_id)
+    if not claim:
+        raise HTTPException(status_code=404, detail=f"Claim {claim_id} not found")
+    return claim
+
+
+@app.get("/api/claims/{claim_id}/pages/{page_id}/image")
+def get_page_image(claim_id: str, page_id: str):
+    claim = db.get_claim(claim_id)
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    page = next((p for p in claim.get("pages", []) if p["page_id"] == page_id), None)
+    if not page:
+        raise HTTPException(status_code=404, detail="Page not found")
+    img_path = Path(page["image_path"])
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Rendered page image missing")
+    return FileResponse(str(img_path), media_type="image/png")
+
+
+@app.post("/api/claims/upload")
+async def upload_claim(
+    policy_number: str = Form(""),
+    claim_id: str = Form(""),
+    network: str = Form("unknown"),
+    files: List[UploadFile] = File(...),
+) -> Dict[str, Any]:
+    cid = claim_id.strip() or f"CLM-{uuid.uuid4().hex[:6].upper()}"
+    net_val: Optional[bool]
+    if network.lower() == "true":
+        net_val = True
+    elif network.lower() == "false":
+        net_val = False
+    else:
+        net_val = None
+
+    dest_dir = UPLOAD_DIR / cid
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    saved_paths: List[Path] = []
+    for f in files:
+        safe_name = "".join(c for c in (f.filename or "doc.pdf") if c.isalnum() or c in "._-")
+        dest = dest_dir / safe_name
+        content = await f.read()
+        dest.write_bytes(content)
+        saved_paths.append(dest)
+
+    db.upsert_claim_shell(claim_id=cid, policy_number=policy_number.strip(), network=net_val, source="workbench")
+    db.log_audit(
+        claim_id=cid,
+        actor="officer@starrhealth.in",
+        role="officer",
+        event_type="CLAIM_UPLOADED",
+        summary=f"Uploaded {len(saved_paths)} file(s) for {cid} (policy={policy_number or 'auto'}, network={net_val})",
+    )
+    job_queue.enqueue(
+        {
+            "claim_id": cid,
+            "policy_number": policy_number.strip(),
+            "network": net_val,
+            "local_files": saved_paths,
+            "source": "workbench",
+            "use_soap_cache": True,
+        }
+    )
+    return {"claim_id": cid, "status": "queued", "status_url": f"/api/claims/{cid}"}
+
+
+@app.patch("/api/claims/{claim_id}/network")
+def update_claim_network(claim_id: str, req: NetworkUpdateRequest) -> Dict[str, Any]:
+    try:
+        return re_adjudicate_existing_claim(claim_id, req.network, actor=req.actor)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/claims/{claim_id}/override")
+def override_claim_decision(claim_id: str, req: OverrideDecisionRequest) -> Dict[str, Any]:
+    claim = db.get_claim(claim_id)
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    dec = req.decision.strip().lower()
+    if dec not in ("approve", "partial", "reject", "query"):
+        raise HTTPException(status_code=400, detail="decision must be approve, partial, reject, or query")
+    if not req.reason.strip():
+        raise HTTPException(status_code=400, detail="Override reason is required for audit compliance")
+
+    before = {"decision": claim["decision"], "payable_amount": claim["payable_amount"]}
+    after = {"decision": dec, "payable_amount": max(0, int(req.payable_amount))}
+    now = db.utc_now_iso()
+    with db.db_session() as conn:
+        conn.execute(
+            """
+            UPDATE claims SET decision=?, payable_amount=?, overridden=1,
+            override_reason=?, override_actor=?, updated_at=?
+            WHERE claim_id=?
+            """,
+            (dec, after["payable_amount"], req.reason.strip(), req.actor, now, claim_id),
+        )
+    db.log_audit(
+        claim_id=claim_id,
+        actor=req.actor,
+        role="officer",
+        event_type="OFFICER_OVERRIDE",
+        summary=f"Officer set {dec.upper()} INR {after['payable_amount']:,} (was {str(before['decision']).upper()} INR {before['payable_amount'] or 0:,})",
+        before=before,
+        after=after,
+        reason=req.reason.strip(),
+    )
+    return db.get_claim(claim_id)  # type: ignore[return-value]
+
+
+@app.post("/api/claims/{claim_id}/soap/push")
+def push_claim_to_soap(claim_id: str, req: SoapPushRequest) -> Dict[str, Any]:
+    claim = db.get_claim(claim_id)
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    if claim["status"] != "ready":
+        raise HTTPException(status_code=400, detail="Claim must be ready before pushing to SOAP core")
+
+    decision = str(claim["decision"] or "query").upper()
+    payable = int(claim["payable_amount"] or 0)
+    remarks = (req.remarks or claim.get("override_reason") or (claim.get("adjudication") or {}).get("reason") or "Adjudicated by Starr Copilot")[:480]
+
+    # Deterministic idempotency key so retries never create duplicate core submissions
+    sig = hashlib.sha256(f"{claim_id}|{decision}|{payable}|{remarks}".encode("utf-8")).hexdigest()[:12]
+    request_id = f"{claim_id}-{uuid.uuid4().hex[:8]}" if req.force_new_request_id else f"{claim_id}-{sig}"
+
+    try:
+        res = soap_client.submit_claim_decision(
+            claim_id=claim_id,
+            decision=decision,
+            payable_amount=payable,
+            remarks=remarks,
+            request_id=request_id,
+        )
+        db.save_soap_submission(
+            claim_id=claim_id,
+            request_id=request_id,
+            action="SubmitClaimDecision",
+            decision=decision,
+            payable_amount=payable,
+            remarks=remarks,
+            status=res["status"],
+            reference_number=res["reference_number"],
+            latency_ms=res["latency_ms"],
+            response=res["raw"],
+        )
+        db.log_audit(
+            claim_id=claim_id,
+            actor=req.actor,
+            role="officer",
+            event_type="SOAP_DECISION_PUSHED",
+            summary=f"Pushed {decision} INR {payable:,} to SOAP core → {res['status']} (ref {res['reference_number'] or 'N/A'}, reqId {request_id})",
+            after=res,
+        )
+        return {"ok": True, "soap": res, "claim": db.get_claim(claim_id)}
+    except Exception as exc:
+        db.save_soap_submission(
+            claim_id=claim_id,
+            request_id=request_id,
+            action="SubmitClaimDecision",
+            decision=decision,
+            payable_amount=payable,
+            remarks=remarks,
+            status="ERROR",
+            reference_number=None,
+            latency_ms=None,
+            response={},
+            error=str(exc),
+        )
+        db.log_audit(
+            claim_id=claim_id,
+            actor=req.actor,
+            role="officer",
+            event_type="SOAP_PUSH_FAILED",
+            summary=f"SOAP push failed for {claim_id}: {exc}",
+        )
+        raise HTTPException(status_code=502, detail=f"SOAP core error: {exc}")
+
+
+@app.post("/api/claims/{claim_id}/soap/reconcile")
+def reconcile_claim_soap_status(claim_id: str) -> Dict[str, Any]:
+    claim = db.get_claim(claim_id)
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    try:
+        res = soap_client.get_claim_status(claim_id)
+        db.save_soap_submission(
+            claim_id=claim_id,
+            request_id=f"reconcile-{claim_id}",
+            action="GetClaimStatus",
+            decision=claim.get("decision"),
+            payable_amount=int(res["payable_amount"]) if str(res.get("payable_amount", "")).isdigit() else claim.get("payable_amount"),
+            remarks="Reconciliation poll",
+            status=res["status"],
+            reference_number=res["reference_number"],
+            latency_ms=res["latency_ms"],
+            response=res["raw"],
+        )
+        db.log_audit(
+            claim_id=claim_id,
+            actor="officer@starrhealth.in",
+            role="officer",
+            event_type="SOAP_RECONCILED",
+            summary=f"Reconciled SOAP status for {claim_id}: {res['status']} (ref {res['reference_number'] or 'N/A'})",
+            after=res,
+        )
+        return {"ok": True, "soap": res, "claim": db.get_claim(claim_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"SOAP reconciliation error: {exc}")
+
+
+@app.post("/api/claims/{claim_id}/chat")
+def claim_chat(claim_id: str, req: ChatRequest) -> Dict[str, Any]:
+    claim = db.get_claim(claim_id)
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    return answer_claim_question(claim, req.question)
+
+
+@app.post("/api/claims/seed")
+def seed_sample_claims(req: SeedRequest) -> Dict[str, Any]:
+    """Queue a batch of sample claims from the extracted Starr dataset (if present on disk)."""
+    if not SEED_INDEX_PATH.exists() or not SEED_CLAIMS_DIR.exists():
+        raise HTTPException(status_code=404, detail="Claims dataset not mounted on this server.")
+    idx = json.loads(SEED_INDEX_PATH.read_text(encoding="utf-8"))
+    if req.claim_ids:
+        selected = [c for c in idx if c["claim_id"] in set(req.claim_ids)]
+    else:
+        selected = idx[: max(1, min(60, req.limit))]
+    queued = []
+    for c in selected:
+        cid = c["claim_id"]
+        cdir = SEED_CLAIMS_DIR / cid
+        files = [cdir / fn for fn in c["files"] if (cdir / fn).exists()]
+        if not files:
+            continue
+        db.upsert_claim_shell(claim_id=cid, policy_number=c["policy_number"], network=True, source="seed")
+        job_queue.enqueue(
+            {
+                "claim_id": cid,
+                "policy_number": c["policy_number"],
+                "network": True,
+                "local_files": files,
+                "source": "seed",
+                "use_soap_cache": True,
+            }
+        )
+        queued.append(cid)
+    return {"queued": queued, "count": len(queued)}
+
+
+# ---------------- Audit Log & Evals ----------------
+
+
+@app.get("/api/audit")
+def get_audit_log(claim_id: Optional[str] = Query(None), limit: int = Query(200)) -> Dict[str, Any]:
+    return {"events": db.list_audit_log(claim_id=claim_id, limit=min(500, limit))}
+
+
+@app.get("/api/evals")
+def get_eval_runs() -> Dict[str, Any]:
+    return {"runs": db.list_eval_runs(limit=10)}
+
+
+# ---------------- Static SPA Fallback ----------------
+
+if FRONTEND_DIST_DIR.exists():
+    assets_dir = FRONTEND_DIST_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+        candidate = FRONTEND_DIST_DIR / full_path
+        if full_path and candidate.exists() and candidate.is_file():
+            return FileResponse(str(candidate))
+        index_html = FRONTEND_DIST_DIR / "index.html"
+        if index_html.exists():
+            return FileResponse(str(index_html))
+        return JSONResponse({"message": "Starr Health Claims Copilot API is running. Build frontend/dist to view the UI."})

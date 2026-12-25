@@ -1,0 +1,32 @@
+# Bonus: On-prem Docker Compose install for Starr Health India data residency
+services:
+  starr-copilot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: starr-health-claims-copilot
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - ENABLE_EVAL_HOOK=true
+      - ENABLE_V2027_RULES=true
+      - RULES_V2027_EFFECTIVE_DATE=2027-01-01
+      - DATA_RESIDENCY_REGION=on-prem-india
+      - SOAP_BASE_URL=https://d1zpa9eaxy19y4.cloudfront.net
+      - SOAP_USERNAME=sandbox
+      - SOAP_PASSWORD=starr-sandbox
+      - LLM_PROVIDER=local
+      - WORKER_CONCURRENCY=2
+      - STARR_DATA_DIR=/app/runtime_data
+    volumes:
+      - starr_data:/app/runtime_data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  starr_data:
+    driver: local

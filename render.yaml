@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: starr-health-claims-copilot
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    envVars:
+      - key: ENABLE_EVAL_HOOK
+        value: "true"
+      - key: ENABLE_V2027_RULES
+        value: "true"
+      - key: RULES_V2027_EFFECTIVE_DATE
+        value: "2027-01-01"
+      - key: DATA_RESIDENCY_REGION
+        value: "ap-south-1 (India — demo hosted in ap-southeast-1)"
+      - key: SOAP_BASE_URL
+        value: https://d1zpa9eaxy19y4.cloudfront.net
+      - key: SOAP_USERNAME
+        value: sandbox
+      - key: SOAP_PASSWORD
+        value: starr-sandbox
+      - key: LLM_PROVIDER
+        value: local
