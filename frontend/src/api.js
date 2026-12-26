@@ -59,11 +59,13 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question }),
     }),
-  seedClaims: (limit = 10, claim_ids = null) =>
+  seedStatus: (batchSize = 10) =>
+    request(`/api/claims/seed/status?batch_size=${encodeURIComponent(batchSize)}`),
+  seedClaims: (limit = 10, claim_ids = null, skip_existing = true) =>
     request('/api/claims/seed', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ limit, claim_ids }),
+      body: JSON.stringify({ limit, claim_ids, skip_existing }),
     }),
   listAudit: (claimId = null) =>
     request(`/api/audit${claimId ? `?claim_id=${encodeURIComponent(claimId)}` : ''}`),

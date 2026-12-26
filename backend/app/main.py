@@ -26,11 +26,14 @@ from .config import (
     ENABLE_EVAL_HOOK,
     ENABLE_V2027_RULES,
     FRONTEND_DIST_DIR,
+    PERSISTENCE_MODE,
+    RENDER_DIR,
     RULES_V2027_EFFECTIVE_DATE,
     SEED_CLAIMS_DIR,
     SEED_INDEX_PATH,
     UPLOAD_DIR,
 )
+from .ingestion import preprocess_for_ocr
 from .pipeline import job_queue, process_claim_sync, re_adjudicate_existing_claim
 from .soap_client import soap_client
 
@@ -53,6 +56,33 @@ async def lifespan(_app: FastAPI):
     except Exception:
         pass
     job_queue.start()
+    # Automatically resume any dataset-seeded claims interrupted by a container restart/sleep
+    try:
+        if SEED_INDEX_PATH.exists() and SEED_CLAIMS_DIR.exists():
+            incomplete = db.list_incomplete_seed_claims()
+            if incomplete:
+                idx_map = {c["claim_id"]: c for c in json.loads(SEED_INDEX_PATH.read_text(encoding="utf-8"))}
+                for row in incomplete:
+                    cid = row["claim_id"]
+                    meta = idx_map.get(cid)
+                    if not meta:
+                        continue
+                    cdir = SEED_CLAIMS_DIR / cid
+                    files = [cdir / fn for fn in meta["files"] if (cdir / fn).exists()]
+                    if files:
+                        net_val = None if row.get("network") is None else bool(row["network"])
+                        job_queue.enqueue(
+                            {
+                                "claim_id": cid,
+                                "policy_number": row.get("policy_number") or meta["policy_number"],
+                                "network": net_val,
+                                "local_files": files,
+                                "source": "seed",
+                                "use_soap_cache": True,
+                            }
+                        )
+    except Exception:
+        pass
     yield
 
 
@@ -106,7 +136,8 @@ class ChatRequest(BaseModel):
 
 class SeedRequest(BaseModel):
     claim_ids: Optional[List[str]] = None
-    limit: int = 12
+    limit: int = 10
+    skip_existing: bool = True
 
 
 # ---------------- Health & Metadata ----------------
@@ -117,7 +148,8 @@ def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "service": "starr-health-claims-copilot",
-        "version": "1.1.0",
+        "version": "1.2.0",
+        "persistence": PERSISTENCE_MODE,
         "rules_v2027_enabled": ENABLE_V2027_RULES,
         "rules_v2027_effective_date": RULES_V2027_EFFECTIVE_DATE,
         "eval_hook_enabled": ENABLE_EVAL_HOOK,
@@ -133,6 +165,8 @@ def dashboard() -> Dict[str, Any]:
     return {
         "metrics": metrics,
         "latest_eval": eval_runs[0] if eval_runs else None,
+        "seed_status": db.get_seed_status(batch_size=10),
+        "persistence": PERSISTENCE_MODE,
         "soap": soap_client.health_summary(),
         "rules": {
             "active_versions": ["v2026.1 (< 2027-01-01)", "v2027.1 (>= 2027-01-01)"],
@@ -250,7 +284,34 @@ def get_page_image(claim_id: str, page_id: str):
         raise HTTPException(status_code=404, detail="Page not found")
     img_path = Path(page["image_path"])
     if not img_path.exists():
-        raise HTTPException(status_code=404, detail="Rendered page image missing")
+        # Ephemeral-host recovery: lazily re-render PNG from bundled dataset file if present
+        candidate_src = Path(page.get("source_path") or "")
+        if not candidate_src.exists():
+            candidate_src = SEED_CLAIMS_DIR / claim_id / page["filename"]
+        if candidate_src.exists():
+            try:
+                import io
+                import pymupdf
+                from PIL import Image
+
+                ext = candidate_src.suffix.lower()
+                if ext == ".pdf":
+                    doc = pymupdf.open(str(candidate_src))
+                    pidx = max(0, min(len(doc) - 1, int(page.get("page_number") or 1) - 1))
+                    pix = doc[pidx].get_pixmap(dpi=250)
+                    raw_img = Image.open(io.BytesIO(pix.tobytes("png")))
+                    doc.close()
+                else:
+                    raw_img = Image.open(str(candidate_src))
+                cropped_pil, _ = preprocess_for_ocr(raw_img)
+                out_dir = RENDER_DIR / claim_id
+                out_dir.mkdir(parents=True, exist_ok=True)
+                img_path = out_dir / f"{candidate_src.stem}_p{int(page.get('page_number') or 1)}.png"
+                cropped_pil.save(str(img_path), format="PNG", optimize=True)
+            except Exception:
+                raise HTTPException(status_code=404, detail="Rendered page image missing and could not be rebuilt")
+        else:
+            raise HTTPException(status_code=404, detail="Rendered page image missing")
     return FileResponse(str(img_path), media_type="image/png")
 
 
@@ -454,17 +515,35 @@ def claim_chat(claim_id: str, req: ChatRequest) -> Dict[str, Any]:
     return answer_claim_question(claim, req.question)
 
 
+@app.get("/api/claims/seed/status")
+def get_seed_status_api(batch_size: int = Query(10, ge=1, le=60)) -> Dict[str, Any]:
+    """Report which dataset claims (CLM001-CLM060) are loaded vs remaining and last batch number."""
+    return {
+        "persistence": PERSISTENCE_MODE,
+        **db.get_seed_status(batch_size=batch_size),
+    }
+
+
 @app.post("/api/claims/seed")
 def seed_sample_claims(req: SeedRequest) -> Dict[str, Any]:
-    """Queue a batch of sample claims from the extracted Starr dataset (if present on disk)."""
+    """Automatically load the next batch of unloaded claims from data/claims/ without overwriting existing claims."""
     if not SEED_INDEX_PATH.exists() or not SEED_CLAIMS_DIR.exists():
         raise HTTPException(status_code=404, detail="Claims dataset not mounted on this server.")
     idx = json.loads(SEED_INDEX_PATH.read_text(encoding="utf-8"))
+    existing = db.get_existing_claim_ids() if req.skip_existing else set()
+
     if req.claim_ids:
-        selected = [c for c in idx if c["claim_id"] in set(req.claim_ids)]
+        target_set = set(req.claim_ids)
+        candidates = [c for c in idx if c["claim_id"] in target_set]
+        skipped = [c["claim_id"] for c in candidates if c["claim_id"] in existing]
+        selected = [c for c in candidates if c["claim_id"] not in existing]
     else:
-        selected = idx[: max(1, min(60, req.limit))]
-    queued = []
+        limit = max(1, min(60, req.limit))
+        unloaded = [c for c in idx if c["claim_id"] not in existing]
+        skipped = [c["claim_id"] for c in idx if c["claim_id"] in existing]
+        selected = unloaded[:limit]
+
+    queued: List[str] = []
     for c in selected:
         cid = c["claim_id"]
         cdir = SEED_CLAIMS_DIR / cid
@@ -483,7 +562,35 @@ def seed_sample_claims(req: SeedRequest) -> Dict[str, Any]:
             }
         )
         queued.append(cid)
-    return {"queued": queued, "count": len(queued)}
+
+    batch_number = None
+    if queued:
+        batch_number = db.record_seed_batch(queued)
+        db.log_audit(
+            claim_id=None,
+            actor="officer@starrhealth.in",
+            role="officer",
+            event_type="BATCH_QUEUED",
+            summary=f"Batch #{batch_number} queued {len(queued)} new claim(s): {queued[0]}–{queued[-1]} (skipped {len(skipped)} already loaded)",
+            after={"batch_number": batch_number, "queued": queued},
+        )
+
+    status_after = db.get_seed_status(batch_size=max(1, min(60, req.limit)))
+    if not queued:
+        message = f"All {status_after['total_dataset_claims']} dataset claims are already loaded."
+    else:
+        message = (
+            f"Batch #{batch_number} queued: {queued[0]}–{queued[-1]} "
+            f"({len(queued)} new, {status_after['remaining_count']} remaining)."
+        )
+    return {
+        "batch_number": batch_number,
+        "queued": queued,
+        "count": len(queued),
+        "skipped_existing_count": len(skipped),
+        "message": message,
+        **status_after,
+    }
 
 
 # ---------------- Audit Log & Evals ----------------

@@ -10,6 +10,11 @@ DATA_DIR = Path(os.getenv("STARR_DATA_DIR", str(BASE_DIR / "runtime_data")))
 UPLOAD_DIR = DATA_DIR / "uploads"
 RENDER_DIR = DATA_DIR / "rendered"
 DB_PATH = Path(os.getenv("STARR_DB_PATH", str(DATA_DIR / "claims.db")))
+_raw_db_url = os.getenv("DATABASE_URL", "").strip()
+if _raw_db_url.startswith("postgres://"):
+    _raw_db_url = "postgresql://" + _raw_db_url[len("postgres://"):]
+DATABASE_URL = _raw_db_url
+PERSISTENCE_MODE = "postgres" if DATABASE_URL else "sqlite"
 POLICY_PDF_DIR = Path(os.getenv("STARR_POLICY_DIR", str(BASE_DIR / "data" / "policies")))
 SEED_CLAIMS_DIR = Path(os.getenv("STARR_SEED_CLAIMS_DIR", str(BASE_DIR / "data" / "claims")))
 SEED_INDEX_PATH = Path(os.getenv("STARR_SEED_INDEX", str(BASE_DIR / "data" / "claims_index.json")))

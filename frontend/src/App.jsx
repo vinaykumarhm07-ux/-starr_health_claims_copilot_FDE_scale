@@ -131,6 +131,8 @@ export default function App() {
           {view === 'queue' && (
             <QueueView
               claims={claims}
+              seedStatus={dashboardData?.seed_status}
+              persistence={dashboardData?.persistence}
               onSelectClaim={openClaim}
               onRefresh={refreshAll}
               onOpenUpload={() => setShowUpload(true)}

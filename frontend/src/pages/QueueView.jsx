@@ -9,12 +9,13 @@ import {
   formatINR,
 } from '../components/Badges'
 
-export default function QueueView({ claims, onSelectClaim, onRefresh, onOpenUpload }) {
+export default function QueueView({ claims, seedStatus, persistence, onSelectClaim, onRefresh, onOpenUpload }) {
   const [search, setSearch] = useState('')
   const [decisionFilter, setDecisionFilter] = useState('')
   const [typeFilter, setTypeFilter] = useState('')
   const [fraudOnly, setFraudOnly] = useState(false)
   const [seeding, setSeeding] = useState(false)
+  const [batchNotice, setBatchNotice] = useState(null)
 
   const STATUS_RANK = { ready: 0, processing: 1, queued: 2, failed: 3 }
 
@@ -41,13 +42,21 @@ export default function QueueView({ claims, onSelectClaim, onRefresh, onOpenUplo
       return String(a.claim_id || '').localeCompare(String(b.claim_id || ''))
     })
 
+  const remaining = seedStatus?.remaining_count
+  const totalDataset = seedStatus?.total_dataset_claims || 60
+  const loadedCount = seedStatus?.loaded_count ?? 0
+  const allLoaded = typeof remaining === 'number' && remaining === 0
+  const nextCount = typeof remaining === 'number' ? Math.min(10, remaining) : 10
+
   const handleSeed = async () => {
     setSeeding(true)
+    setBatchNotice(null)
     try {
-      await api.seedClaims(10)
+      const res = await api.seedClaims(10)
+      setBatchNotice({ type: res.count > 0 ? 'ok' : 'info', text: res.message })
       onRefresh?.()
     } catch (err) {
-      alert(err.message)
+      setBatchNotice({ type: 'error', text: err.message })
     } finally {
       setSeeding(false)
     }
@@ -58,9 +67,31 @@ export default function QueueView({ claims, onSelectClaim, onRefresh, onOpenUplo
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-slate-900">Claims Queue</h1>
-          <p className="text-sm text-slate-500">{filtered.length} of {claims.length} claims shown</p>
+          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-sm text-slate-500">
+            <span>{filtered.length} of {claims.length} claims shown</span>
+            {typeof remaining === 'number' && (
+              <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600">
+                Dataset: {loadedCount}/{totalDataset} loaded
+                {seedStatus?.last_batch_number > 0 ? ` · Last batch #${seedStatus.last_batch_number}` : ''}
+              </span>
+            )}
+            <span
+              className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                persistence === 'postgres'
+                  ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20'
+                  : 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-600/20'
+              }`}
+              title={
+                persistence === 'postgres'
+                  ? 'Claims persist permanently across restarts via PostgreSQL.'
+                  : 'Local SQLite mode: set DATABASE_URL (e.g. Neon free Postgres) to persist across Render restarts.'
+              }
+            >
+              {persistence === 'postgres' ? 'DB: Postgres (Persistent)' : 'DB: SQLite (Local)'}
+            </span>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={onRefresh}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
@@ -69,10 +100,17 @@ export default function QueueView({ claims, onSelectClaim, onRefresh, onOpenUplo
           </button>
           <button
             onClick={handleSeed}
-            disabled={seeding}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            disabled={seeding || allLoaded}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-100 disabled:text-slate-400"
           >
-            <Database className="h-3.5 w-3.5" /> {seeding ? 'Seeding...' : 'Load Sample Batch'}
+            <Database className="h-3.5 w-3.5" />
+            {seeding
+              ? 'Queueing...'
+              : allLoaded
+                ? `All ${totalDataset} Loaded`
+                : typeof remaining === 'number'
+                  ? `Load Next ${nextCount} Claims (${remaining} left)`
+                  : 'Load Next 10 Claims'}
           </button>
           <button
             onClick={onOpenUpload}
@@ -82,6 +120,21 @@ export default function QueueView({ claims, onSelectClaim, onRefresh, onOpenUplo
           </button>
         </div>
       </div>
+
+      {batchNotice && (
+        <div
+          className={`flex items-center justify-between rounded-lg px-4 py-2 text-xs font-medium ${
+            batchNotice.type === 'error'
+              ? 'bg-rose-50 text-rose-700 ring-1 ring-rose-200'
+              : batchNotice.type === 'ok'
+                ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                : 'bg-slate-100 text-slate-700 ring-1 ring-slate-200'
+          }`}
+        >
+          <span>{batchNotice.text}</span>
+          <button onClick={() => setBatchNotice(null)} className="ml-4 font-bold opacity-70 hover:opacity-100">×</button>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-3 shadow-xs">
