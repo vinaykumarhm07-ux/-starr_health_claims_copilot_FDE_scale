@@ -392,7 +392,8 @@ def override_claim_decision(claim_id: str, req: OverrideDecisionRequest) -> Dict
     after = {"decision": dec, "payable_amount": max(0, int(req.payable_amount))}
     now = db.utc_now_iso()
     with db.db_session() as conn:
-        conn.execute(
+        db._exec(
+            conn,
             """
             UPDATE claims SET decision=?, payable_amount=?, overridden=1,
             override_reason=?, override_actor=?, updated_at=?

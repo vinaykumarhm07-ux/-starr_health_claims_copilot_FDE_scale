@@ -295,7 +295,8 @@ def re_adjudicate_existing_claim(claim_id: str, network: Optional[bool], actor: 
     now = db.utc_now_iso()
     import json
     with db.db_session() as conn:
-        conn.execute(
+        db._exec(
+            conn,
             """
             UPDATE claims SET
                 network=?, claim_type=?, rules_version=?, decision=?, auto_decision=?,
