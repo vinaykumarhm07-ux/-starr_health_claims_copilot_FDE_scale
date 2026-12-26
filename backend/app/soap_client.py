@@ -122,7 +122,8 @@ class StarrSoapClient:
                 fault = self._parse_fault(root)
                 if fault:
                     code, msg = fault
-                    if "SYSTEM_BUSY" in code or "SYSTEM_BUSY" in msg:
+                    combined_low = f"{code} {msg}".lower()
+                    if "system_busy" in combined_low or "busy" in combined_low or "retry later" in combined_low:
                         if attempt < SOAP_MAX_RETRIES:
                             self.stats["retries"] += 1
                             time.sleep(0.8 * (2 ** (attempt - 1)))

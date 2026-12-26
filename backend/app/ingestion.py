@@ -290,8 +290,8 @@ def ingest_claim_files(claim_id: str, file_paths: List[Path]) -> List[Dict[str, 
         for pnum, raw_img, embedded_text in pil_pages:
             page_id = f"{claim_id}__{fp.stem}__p{pnum}"
             cropped_pil, ocr_pil = preprocess_for_ocr(raw_img)
-            img_path = out_dir / f"{fp.stem}_p{pnum}.png"
-            cropped_pil.save(str(img_path), format="PNG", optimize=True)
+            img_path = out_dir / f"{fp.stem}_p{pnum}.jpg"
+            cropped_pil.save(str(img_path), format="JPEG", quality=82)
 
             # Use embedded text only if substantial (scanned PDFs in Starr pack have empty text layer)
             if len(embedded_text) > 120:

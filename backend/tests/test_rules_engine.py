@@ -336,3 +336,21 @@ def test_soap_session_expired_in_http_500_triggers_relogin(tmp_path):
     assert res["reference_number"] == "REF-1"
     assert client.stats["logins"] == 2
     assert client.stats["session_refreshes"] >= 1
+
+
+def test_soap_core_system_busy_retries_case_insensitive(tmp_path):
+    client = StarrSoapClient(cache_path=tmp_path / "cache2.json")
+    responses = [
+        MagicMock(status_code=200, text='<Envelope><Body><LoginResponse><SessionToken>tok1</SessionToken></LoginResponse></Body></Envelope>'),
+        MagicMock(status_code=500, text='<Envelope><Body><Fault><faultcode>soapenv:Client</faultcode><faultstring>Core system busy, retry later</faultstring></Fault></Body></Envelope>'),
+        MagicMock(status_code=200, text='<Envelope><Body><GetClaimStatusResponse><Status>READY</Status><ReferenceNumber>REF-2</ReferenceNumber><PayableAmount>56080</PayableAmount></GetClaimStatusResponse></Body></Envelope>'),
+    ]
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.post.side_effect = responses
+
+    with patch("app.soap_client.httpx.Client", return_value=mock_http), patch("app.soap_client.time.sleep"):
+        res = client.get_claim_status("CLM014")
+    assert res["status"] == "READY"
+    assert res["reference_number"] == "REF-2"
+    assert client.stats["retries"] == 1

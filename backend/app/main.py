@@ -33,7 +33,6 @@ from .config import (
     SEED_INDEX_PATH,
     UPLOAD_DIR,
 )
-from .ingestion import preprocess_for_ocr
 from .pipeline import job_queue, process_claim_sync, re_adjudicate_existing_claim
 from .soap_client import soap_client
 
@@ -282,37 +281,45 @@ def get_page_image(claim_id: str, page_id: str):
     page = next((p for p in claim.get("pages", []) if p["page_id"] == page_id), None)
     if not page:
         raise HTTPException(status_code=404, detail="Page not found")
-    img_path = Path(page["image_path"])
-    if not img_path.exists():
-        # Ephemeral-host recovery: lazily re-render PNG from bundled dataset file if present
-        candidate_src = Path(page.get("source_path") or "")
-        if not candidate_src.exists():
-            candidate_src = SEED_CLAIMS_DIR / claim_id / page["filename"]
-        if candidate_src.exists():
-            try:
-                import io
-                import pymupdf
-                from PIL import Image
 
-                ext = candidate_src.suffix.lower()
-                if ext == ".pdf":
-                    doc = pymupdf.open(str(candidate_src))
-                    pidx = max(0, min(len(doc) - 1, int(page.get("page_number") or 1) - 1))
-                    pix = doc[pidx].get_pixmap(dpi=250)
-                    raw_img = Image.open(io.BytesIO(pix.tobytes("png")))
-                    doc.close()
-                else:
-                    raw_img = Image.open(str(candidate_src))
-                cropped_pil, _ = preprocess_for_ocr(raw_img)
-                out_dir = RENDER_DIR / claim_id
-                out_dir.mkdir(parents=True, exist_ok=True)
-                img_path = out_dir / f"{candidate_src.stem}_p{int(page.get('page_number') or 1)}.png"
-                cropped_pil.save(str(img_path), format="PNG", optimize=True)
-            except Exception:
-                raise HTTPException(status_code=404, detail="Rendered page image missing and could not be rebuilt")
-        else:
-            raise HTTPException(status_code=404, detail="Rendered page image missing")
-    return FileResponse(str(img_path), media_type="image/png")
+    cache_headers = {"Cache-Control": "public, max-age=86400"}
+    img_path = Path(page["image_path"])
+
+    # Fast path: serve existing cached JPEG/PNG directly if present
+    jpg_cache = RENDER_DIR / claim_id / f"{Path(page['filename']).stem}_p{int(page.get('page_number') or 1)}.jpg"
+    if jpg_cache.exists():
+        return FileResponse(str(jpg_cache), media_type="image/jpeg", headers=cache_headers)
+    if img_path.exists():
+        return FileResponse(str(img_path), media_type="image/png", headers=cache_headers)
+
+    # Ephemeral-host recovery: lightweight render (NO OpenCV, NO PNG optimize=True!)
+    candidate_src = Path(page.get("source_path") or "")
+    if not candidate_src.exists():
+        candidate_src = SEED_CLAIMS_DIR / claim_id / page["filename"]
+    if not candidate_src.exists():
+        raise HTTPException(status_code=404, detail="Rendered page image missing")
+
+    ext = candidate_src.suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        return FileResponse(str(candidate_src), media_type="image/jpeg", headers=cache_headers)
+    if ext == ".png":
+        return FileResponse(str(candidate_src), media_type="image/png", headers=cache_headers)
+    if ext == ".webp":
+        return FileResponse(str(candidate_src), media_type="image/webp", headers=cache_headers)
+
+    try:
+        import pymupdf
+
+        out_dir = RENDER_DIR / claim_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        doc = pymupdf.open(str(candidate_src))
+        pidx = max(0, min(len(doc) - 1, int(page.get("page_number") or 1) - 1))
+        pix = doc[pidx].get_pixmap(dpi=130, alpha=False)
+        pix.save(str(jpg_cache), jpg_quality=82)
+        doc.close()
+        return FileResponse(str(jpg_cache), media_type="image/jpeg", headers=cache_headers)
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not render PDF page image")
 
 
 @app.post("/api/claims/upload")
