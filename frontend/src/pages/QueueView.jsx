@@ -16,21 +16,30 @@ export default function QueueView({ claims, onSelectClaim, onRefresh, onOpenUplo
   const [fraudOnly, setFraudOnly] = useState(false)
   const [seeding, setSeeding] = useState(false)
 
-  const filtered = (claims || []).filter((c) => {
-    if (decisionFilter && c.decision !== decisionFilter) return false
-    if (typeFilter && c.claim_type !== typeFilter) return false
-    if (fraudOnly && !(c.fraud_flags && c.fraud_flags.length > 0)) return false
-    if (search) {
-      const q = search.toLowerCase()
-      const hit =
-        (c.claim_id || '').toLowerCase().includes(q) ||
-        (c.patient_name || '').toLowerCase().includes(q) ||
-        (c.policy_number || '').toLowerCase().includes(q) ||
-        (c.diagnosis || '').toLowerCase().includes(q)
-      if (!hit) return false
-    }
-    return true
-  })
+  const STATUS_RANK = { ready: 0, processing: 1, queued: 2, failed: 3 }
+
+  const filtered = (claims || [])
+    .filter((c) => {
+      if (decisionFilter && c.decision !== decisionFilter) return false
+      if (typeFilter && c.claim_type !== typeFilter) return false
+      if (fraudOnly && !(c.fraud_flags && c.fraud_flags.length > 0)) return false
+      if (search) {
+        const q = search.toLowerCase()
+        const hit =
+          (c.claim_id || '').toLowerCase().includes(q) ||
+          (c.patient_name || '').toLowerCase().includes(q) ||
+          (c.policy_number || '').toLowerCase().includes(q) ||
+          (c.diagnosis || '').toLowerCase().includes(q)
+        if (!hit) return false
+      }
+      return true
+    })
+    .sort((a, b) => {
+      const ra = STATUS_RANK[a.status] ?? 4
+      const rb = STATUS_RANK[b.status] ?? 4
+      if (ra !== rb) return ra - rb
+      return String(a.claim_id || '').localeCompare(String(b.claim_id || ''))
+    })
 
   const handleSeed = async () => {
     setSeeding(true)
