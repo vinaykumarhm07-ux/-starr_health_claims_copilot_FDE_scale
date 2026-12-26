@@ -88,19 +88,76 @@ class ClaimJobQueue:
 job_queue = ClaimJobQueue()
 
 
+import ipaddress
+import re
+import socket
+from urllib.parse import urljoin, urlparse
+
+from .config import JOB_MAX_RETRIES, MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, UPLOAD_DIR, WORKER_CONCURRENCY
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def sanitize_claim_id(claim_id: str) -> str:
+    cid = (claim_id or "").strip()
+    if not SAFE_ID_RE.match(cid):
+        raise ValueError("Invalid claim_id: must be 1-64 chars of letters, digits, '_' or '-'.")
+    return cid
+
+
+def _validate_public_http_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Blocked non-HTTP(S) URL: {url}")
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        raise ValueError(f"Blocked local hostname: {host}")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"DNS lookup failed for {host}: {exc}") from exc
+    for info in infos:
+        ip_str = info[4][0]
+        ip = ipaddress.ip_address(ip_str)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            raise ValueError(f"Blocked non-public destination IP ({ip_str}) for host {host}")
+
+
 def _download_urls(claim_id: str, urls: List[str]) -> List[Path]:
-    dest_dir = UPLOAD_DIR / claim_id
+    safe_cid = sanitize_claim_id(claim_id)
+    if len(urls) > MAX_UPLOAD_FILES:
+        raise ValueError(f"Too many files ({len(urls)} > max {MAX_UPLOAD_FILES})")
+    dest_dir = (UPLOAD_DIR / safe_cid).resolve()
+    if UPLOAD_DIR.resolve() not in dest_dir.parents:
+        raise ValueError("Invalid upload path")
     dest_dir.mkdir(parents=True, exist_ok=True)
     saved: List[Path] = []
-    with httpx.Client(timeout=45.0, follow_redirects=True) as client:
-        for i, url in enumerate(urls):
-            raw_name = Path(url.split("?")[0]).name or f"file_{i+1}.pdf"
-            # Sanitize filename
-            safe_name = "".join(c for c in raw_name if c.isalnum() or c in "._-") or f"file_{i+1}.bin"
-            dest = dest_dir / safe_name
-            with client.get(url) as resp:
-                resp.raise_for_status()
-                dest.write_bytes(resp.content)
+    with httpx.Client(timeout=45.0, follow_redirects=False) as client:
+        for i, raw_url in enumerate(urls):
+            current_url = raw_url
+            resp = None
+            for _hop in range(5):
+                _validate_public_http_url(current_url)
+                resp = client.get(current_url)
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location")
+                    if not loc:
+                        raise ValueError("Redirect without Location header")
+                    current_url = urljoin(current_url, loc)
+                    continue
+                break
+            if resp is None:
+                raise ValueError("Too many redirects while downloading file")
+            resp.raise_for_status()
+            content = resp.content
+            if len(content) > MAX_UPLOAD_BYTES:
+                raise ValueError(f"File exceeds max allowed size ({MAX_UPLOAD_BYTES // (1024*1024)} MB)")
+            raw_name = Path(current_url.split("?")[0]).name or f"file_{i+1}.pdf"
+            safe_name = "".join(c for c in raw_name if c.isalnum() or c in "._-").lstrip(".") or f"file_{i+1}.bin"
+            dest = (dest_dir / safe_name).resolve()
+            if dest_dir not in dest.parents:
+                raise ValueError("Invalid target filename")
+            dest.write_bytes(content)
             saved.append(dest)
     return saved
 

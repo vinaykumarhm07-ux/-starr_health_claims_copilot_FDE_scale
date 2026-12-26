@@ -22,9 +22,15 @@ GOLD_SET_PATH = Path(os.getenv("STARR_GOLD_SET", str(BASE_DIR / "evals" / "gold_
 POLICY_CACHE_PATH = Path(os.getenv("STARR_POLICY_CACHE", str(DATA_DIR / "policy_cache.json")))
 FRONTEND_DIST_DIR = Path(os.getenv("STARR_FRONTEND_DIST", str(BASE_DIR / "frontend" / "dist")))
 
-# Feature flags
+# Feature flags & security controls
 ENABLE_EVAL_HOOK = os.getenv("ENABLE_EVAL_HOOK", "true").lower() in ("1", "true", "yes")
 DATA_RESIDENCY_REGION = os.getenv("DATA_RESIDENCY_REGION", "ap-south-1 (India)")
+WORKBENCH_API_KEY = os.getenv("WORKBENCH_API_KEY", "").strip()
+EVAL_HOOK_TOKEN = os.getenv("EVAL_HOOK_TOKEN", "").strip()
+CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(15 * 1024 * 1024)))  # 15 MB per file
+MAX_UPLOAD_FILES = int(os.getenv("MAX_UPLOAD_FILES", "20"))
+ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".webp"}
 
 # SOAP Core Sandbox (M6)
 SOAP_BASE_URL = os.getenv("SOAP_BASE_URL", "https://d1zpa9eaxy19y4.cloudfront.net")

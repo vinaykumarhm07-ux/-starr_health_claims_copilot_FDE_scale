@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -22,18 +23,30 @@ from pydantic import BaseModel, Field
 from . import db
 from .clause_reasoner import answer_claim_question
 from .config import (
+    ALLOWED_UPLOAD_EXTENSIONS,
+    CORS_ORIGINS,
     DATA_RESIDENCY_REGION,
     ENABLE_EVAL_HOOK,
     ENABLE_V2027_RULES,
+    EVAL_HOOK_TOKEN,
     FRONTEND_DIST_DIR,
+    MAX_UPLOAD_BYTES,
+    MAX_UPLOAD_FILES,
     PERSISTENCE_MODE,
     RENDER_DIR,
     RULES_V2027_EFFECTIVE_DATE,
     SEED_CLAIMS_DIR,
     SEED_INDEX_PATH,
     UPLOAD_DIR,
+    WORKBENCH_API_KEY,
 )
-from .pipeline import job_queue, process_claim_sync, re_adjudicate_existing_claim
+from .pipeline import (
+    _validate_public_http_url,
+    job_queue,
+    process_claim_sync,
+    re_adjudicate_existing_claim,
+    sanitize_claim_id,
+)
 from .soap_client import soap_client
 
 
@@ -87,18 +100,61 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Starr Health Claims Copilot",
-    version="1.1.0",
+    version="1.2.1",
     description="AI-assisted health insurance claims adjudication, fraud detection, SOAP core adapter, and officer workbench.",
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Restrict CORS to explicit allowlist when configured; never pair allow_origins=["*"] with credentials
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-API-Key"],
+    )
+
+
+def _extract_presented_token(request: Request) -> str:
+    api_key = request.headers.get("x-api-key", "").strip()
+    if api_key:
+        return api_key
+    auth = request.headers.get("authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+@app.middleware("http")
+async def security_and_auth_middleware(request: Request, call_next):
+    path = request.url.path
+
+    # Optional fail-closed API key authentication for real-PHI deployments
+    if request.method != "OPTIONS":
+        if path.startswith("/api/eval/claims") and EVAL_HOOK_TOKEN:
+            tok = _extract_presented_token(request)
+            if not tok or not secrets.compare_digest(tok, EVAL_HOOK_TOKEN):
+                return JSONResponse({"detail": "Unauthorized eval hook request"}, status_code=401)
+        elif (
+            WORKBENCH_API_KEY
+            and path.startswith("/api/")
+            and path != "/api/health"
+            and not path.startswith("/api/eval/claims")
+        ):
+            tok = _extract_presented_token(request)
+            if not tok or not secrets.compare_digest(tok, WORKBENCH_API_KEY):
+                return JSONResponse({"detail": "Unauthorized: valid API key required"}, status_code=401)
+
+    response = await call_next(request)
+    # Security hardening headers
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if path.startswith("/api/") and "/image" not in path:
+        response.headers.setdefault("Cache-Control", "private, no-store")
+    return response
 
 
 # ---------------- Request Models ----------------
@@ -147,8 +203,10 @@ def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "service": "starr-health-claims-copilot",
-        "version": "1.2.0",
+        "version": "1.2.1",
         "persistence": PERSISTENCE_MODE,
+        "auth_enabled": bool(WORKBENCH_API_KEY),
+        "eval_hook_auth_enabled": bool(EVAL_HOOK_TOKEN),
         "rules_v2027_enabled": ENABLE_V2027_RULES,
         "rules_v2027_effective_date": RULES_V2027_EFFECTIVE_DATE,
         "eval_hook_enabled": ENABLE_EVAL_HOOK,
@@ -184,26 +242,37 @@ def eval_hook_submit(req: EvalClaimRequest) -> Dict[str, Any]:
     """Automated evaluator hook. Keep request/response schema exact."""
     if not ENABLE_EVAL_HOOK:
         raise HTTPException(status_code=403, detail="Eval hook is disabled (set ENABLE_EVAL_HOOK=true).")
+    try:
+        cid = sanitize_claim_id(req.claim_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if not req.files:
         raise HTTPException(status_code=400, detail="files list must not be empty")
+    if len(req.files) > MAX_UPLOAD_FILES:
+        raise HTTPException(status_code=400, detail=f"Too many files (max {MAX_UPLOAD_FILES})")
+    for url in req.files:
+        try:
+            _validate_public_http_url(url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Rejected file URL: {exc}")
 
     db.upsert_claim_shell(
-        claim_id=req.claim_id,
+        claim_id=cid,
         policy_number=req.policy_number,
         network=req.network,
         source="eval_hook",
     )
     db.log_audit(
-        claim_id=req.claim_id,
+        claim_id=cid,
         actor="eval-hook",
         role="evaluator",
         event_type="CLAIM_QUEUED",
-        summary=f"Queued claim {req.claim_id} via /api/eval/claims ({len(req.files)} files, network={req.network})",
-        after={"policy_number": req.policy_number, "network": req.network, "files": req.files},
+        summary=f"Queued claim {cid} via /api/eval/claims ({len(req.files)} files, network={req.network})",
+        after={"policy_number": req.policy_number, "network": req.network, "file_count": len(req.files)},
     )
     job_queue.enqueue(
         {
-            "claim_id": req.claim_id,
+            "claim_id": cid,
             "policy_number": req.policy_number,
             "network": req.network,
             "file_urls": req.files,
@@ -211,7 +280,7 @@ def eval_hook_submit(req: EvalClaimRequest) -> Dict[str, Any]:
             "use_soap_cache": True,
         }
     )
-    return {"status_url": f"/api/eval/claims/{req.claim_id}"}
+    return {"status_url": f"/api/eval/claims/{cid}"}
 
 
 @app.get("/api/eval/claims/{claim_id}")
@@ -275,18 +344,26 @@ def get_claim_api(claim_id: str) -> Dict[str, Any]:
 
 @app.get("/api/claims/{claim_id}/pages/{page_id}/image")
 def get_page_image(claim_id: str, page_id: str):
-    claim = db.get_claim(claim_id)
+    try:
+        safe_cid = sanitize_claim_id(claim_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    claim = db.get_claim(safe_cid)
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found")
     page = next((p for p in claim.get("pages", []) if p["page_id"] == page_id), None)
     if not page:
         raise HTTPException(status_code=404, detail="Page not found")
 
-    cache_headers = {"Cache-Control": "public, max-age=86400"}
+    # Never mark claim documents as public so shared proxies/CDNs do not cache them
+    cache_headers = {"Cache-Control": "private, max-age=300"}
     img_path = Path(page["image_path"])
 
     # Fast path: serve existing cached JPEG/PNG directly if present
-    jpg_cache = RENDER_DIR / claim_id / f"{Path(page['filename']).stem}_p{int(page.get('page_number') or 1)}.jpg"
+    safe_stem = Path(page["filename"]).stem
+    jpg_cache = (RENDER_DIR / safe_cid / f"{safe_stem}_p{int(page.get('page_number') or 1)}.jpg").resolve()
+    if RENDER_DIR.resolve() not in jpg_cache.parents:
+        raise HTTPException(status_code=400, detail="Invalid page path")
     if jpg_cache.exists():
         return FileResponse(str(jpg_cache), media_type="image/jpeg", headers=cache_headers)
     if img_path.exists():
@@ -295,7 +372,9 @@ def get_page_image(claim_id: str, page_id: str):
     # Ephemeral-host recovery: lightweight render (NO OpenCV, NO PNG optimize=True!)
     candidate_src = Path(page.get("source_path") or "")
     if not candidate_src.exists():
-        candidate_src = SEED_CLAIMS_DIR / claim_id / page["filename"]
+        candidate_src = (SEED_CLAIMS_DIR / safe_cid / Path(page["filename"]).name).resolve()
+        if SEED_CLAIMS_DIR.resolve() not in candidate_src.parents:
+            raise HTTPException(status_code=400, detail="Invalid source path")
     if not candidate_src.exists():
         raise HTTPException(status_code=404, detail="Rendered page image missing")
 
@@ -310,7 +389,7 @@ def get_page_image(claim_id: str, page_id: str):
     try:
         import pymupdf
 
-        out_dir = RENDER_DIR / claim_id
+        out_dir = (RENDER_DIR / safe_cid).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         doc = pymupdf.open(str(candidate_src))
         pidx = max(0, min(len(doc) - 1, int(page.get("page_number") or 1) - 1))
@@ -329,7 +408,16 @@ async def upload_claim(
     network: str = Form("unknown"),
     files: List[UploadFile] = File(...),
 ) -> Dict[str, Any]:
-    cid = claim_id.strip() or f"CLM-{uuid.uuid4().hex[:6].upper()}"
+    raw_cid = claim_id.strip() or f"CLM-{uuid.uuid4().hex[:6].upper()}"
+    try:
+        cid = sanitize_claim_id(raw_cid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not files:
+        raise HTTPException(status_code=400, detail="At least one file is required")
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(status_code=400, detail=f"Too many files (max {MAX_UPLOAD_FILES})")
+
     net_val: Optional[bool]
     if network.lower() == "true":
         net_val = True
@@ -338,13 +426,29 @@ async def upload_claim(
     else:
         net_val = None
 
-    dest_dir = UPLOAD_DIR / cid
+    dest_dir = (UPLOAD_DIR / cid).resolve()
+    if UPLOAD_DIR.resolve() not in dest_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid upload directory")
     dest_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: List[Path] = []
     for f in files:
-        safe_name = "".join(c for c in (f.filename or "doc.pdf") if c.isalnum() or c in "._-")
-        dest = dest_dir / safe_name
+        base_name = Path(f.filename or "doc.pdf").name
+        ext = Path(base_name).suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{ext}'. Allowed: {', '.join(sorted(ALLOWED_UPLOAD_EXTENSIONS))}",
+            )
+        safe_name = "".join(c for c in base_name if c.isalnum() or c in "._-").lstrip(".") or f"doc{ext}"
+        dest = (dest_dir / safe_name).resolve()
+        if dest_dir not in dest.parents:
+            raise HTTPException(status_code=400, detail="Invalid filename")
         content = await f.read()
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File '{safe_name}' exceeds max size ({MAX_UPLOAD_BYTES // (1024*1024)} MB)",
+            )
         dest.write_bytes(content)
         saved_paths.append(dest)
 
